@@ -1,0 +1,642 @@
+// SPDX-FileCopyrightText: Copyright 2026 ArmPlay
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Eden as a libretro core, made for ArmPlay.
+//
+// Based on suyu's libretro core (suyu-v0.0.4, src/libretro_core/retro_core.cpp, GPL-2.0-or-later):
+// the core options, the button map onto InputCommon's VirtualGamepad and the boot order come from there.
+//
+// What is different from suyu's core: suyu rendered headless and copied every frame back to the CPU.
+// Here Eden keeps its normal Android Vulkan path. It presents into an ANativeWindow that belongs to an
+// AImageReader, and each retro_run draws the newest of those buffers (an AHardwareBuffer) into the
+// frontend's GLES framebuffer through an EGLImage. No copy through the CPU, and Eden's renderer is unchanged.
+//
+// Eden runs on its own threads. When the frontend stops calling retro_run (ArmPlay's pause menu, or
+// the app in the background) a watchdog pauses the emulated system, and the next retro_run resumes it.
+//
+// Audio goes straight to the device through Eden's own cubeb sink.
+// Save states are not offered: Eden has none.
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+
+#include <android/hardware_buffer.h>
+#include <android/log.h>
+#include <android/native_window.h>
+#include <media/NdkImage.h>
+#include <media/NdkImageReader.h>
+
+#define EGL_EGLEXT_PROTOTYPES
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
+
+#include "common/dynamic_library.h"
+#include "common/frontend/emu_window.h"
+#include "common/frontend/graphics_context.h"
+#include "common/fs/fs.h"
+#include "common/fs/path_util.h"
+#include "common/logging.h"
+#include "common/settings.h"
+#include "core/core.h"
+#include "core/cpu_manager.h"
+#include "core/crypto/key_manager.h"
+#include "core/file_sys/registered_cache.h"
+#include "core/file_sys/vfs/vfs_real.h"
+#include "core/hle/service/am/applet_manager.h"
+#include "core/hle/service/filesystem/filesystem.h"
+#include "hid_core/hid_core.h"
+#include "input_common/drivers/virtual_gamepad.h"
+#include "input_common/main.h"
+#include "video_core/gpu.h"
+#include "video_core/rasterizer_interface.h"
+#include "video_core/renderer_base.h"
+
+#include "libretro.h"
+
+// common/device_power_state.cpp reads these on Android; Eden's own app sets them from Java.
+std::atomic<int> g_battery_percentage = {100};
+std::atomic<bool> g_is_charging = {true};
+std::atomic<bool> g_has_battery = {false};
+
+#define ALOG(...) __android_log_print(ANDROID_LOG_INFO, "ArmPlayEden", __VA_ARGS__)
+
+namespace {
+
+retro_environment_t env_cb;
+retro_video_refresh_t video_cb;
+retro_audio_sample_batch_t audio_batch_cb;
+retro_input_poll_t input_poll_cb;
+retro_input_state_t input_state_cb;
+retro_hw_render_callback hw_render{};
+
+std::string system_dir;
+std::string eden_dir;
+
+// ---------------------------------------------------------------- the window Eden presents into
+
+class ArmPlayContext final : public Core::Frontend::GraphicsContext {
+public:
+    explicit ArmPlayContext(std::shared_ptr<Common::DynamicLibrary> lib) : library(std::move(lib)) {}
+    std::shared_ptr<Common::DynamicLibrary> GetDriverLibrary() override { return library; }
+
+private:
+    std::shared_ptr<Common::DynamicLibrary> library;
+};
+
+class ArmPlayWindow final : public Core::Frontend::EmuWindow {
+public:
+    ArmPlayWindow(ANativeWindow* surface, u32 width, u32 height,
+                  std::shared_ptr<Common::DynamicLibrary> lib)
+        : library(std::move(lib)) {
+        window_info.type = Core::Frontend::WindowSystemType::Android;
+        window_info.render_surface = surface;
+        UpdateCurrentFramebufferLayout(width, height);
+    }
+    std::unique_ptr<Core::Frontend::GraphicsContext> CreateSharedContext() const override {
+        return std::make_unique<ArmPlayContext>(library);
+    }
+    bool IsShown() const override { return true; }
+    void OnFrameDisplayed() override { frames.fetch_add(1, std::memory_order_relaxed); }
+
+    std::atomic<u64> frames{0};
+
+private:
+    std::shared_ptr<Common::DynamicLibrary> library;
+};
+
+// ---------------------------------------------------------------- emulator state
+
+std::unique_ptr<Core::System> sys;
+std::shared_ptr<FileSys::RealVfsFilesystem> vfs;
+std::unique_ptr<FileSys::ManualContentProvider> manual_provider;
+std::unique_ptr<InputCommon::InputSubsystem> input;
+std::unique_ptr<ArmPlayWindow> window;
+std::shared_ptr<Common::DynamicLibrary> vulkan;
+bool loaded = false;
+std::atomic<bool> exit_requested{false};
+
+AImageReader* reader = nullptr;
+u32 out_w = 1280, out_h = 720;
+
+// pause watchdog
+std::mutex run_mutex;
+std::atomic<int64_t> last_run_ms{0};
+bool sys_paused = false;
+std::thread watchdog;
+std::atomic<bool> watchdog_stop{false};
+
+int64_t NowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+// ---------------------------------------------------------------- GLES side
+
+GLuint prog = 0, vbo = 0, tex = 0;
+EGLImageKHR egl_image = EGL_NO_IMAGE_KHR;
+AImage* held = nullptr; // the image currently on screen; given back when a newer one arrives
+PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC pGetNativeClientBuffer = nullptr;
+PFNEGLCREATEIMAGEKHRPROC pCreateImage = nullptr;
+PFNEGLDESTROYIMAGEKHRPROC pDestroyImage = nullptr;
+PFNGLEGLIMAGETARGETTEXTURE2DOESPROC pImageTargetTexture = nullptr;
+
+const char* kVs = R"(#version 300 es
+layout(location = 0) in vec2 pos;
+out vec2 uv;
+void main() {
+    uv = vec2((pos.x + 1.0) * 0.5, (1.0 - pos.y) * 0.5);
+    gl_Position = vec4(pos, 0.0, 1.0);
+})";
+
+const char* kFs = R"(#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision mediump float;
+uniform samplerExternalOES img;
+in vec2 uv;
+out vec4 color;
+void main() {
+    color = vec4(texture(img, uv).rgb, 1.0);
+})";
+
+GLuint Compile(GLenum type, const char* src) {
+    GLuint s = glCreateShader(type);
+    glShaderSource(s, 1, &src, nullptr);
+    glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[512] = {};
+        glGetShaderInfoLog(s, sizeof(log), nullptr, log);
+        ALOG("shader error: %s", log);
+    }
+    return s;
+}
+
+void ContextReset() {
+    pGetNativeClientBuffer = reinterpret_cast<PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC>(
+        eglGetProcAddress("eglGetNativeClientBufferANDROID"));
+    pCreateImage = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(eglGetProcAddress("eglCreateImageKHR"));
+    pDestroyImage = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(eglGetProcAddress("eglDestroyImageKHR"));
+    pImageTargetTexture = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
+        eglGetProcAddress("glEGLImageTargetTexture2DOES"));
+
+    prog = glCreateProgram();
+    GLuint vs = Compile(GL_VERTEX_SHADER, kVs);
+    GLuint fs = Compile(GL_FRAGMENT_SHADER, kFs);
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+
+    const GLfloat quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+    glGenBuffers(1, &vbo);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+    glGenTextures(1, &tex);
+    ALOG("GL ready (image import %s)", pGetNativeClientBuffer && pCreateImage && pImageTargetTexture ? "yes" : "MISSING");
+}
+
+void DropImage() {
+    if (egl_image != EGL_NO_IMAGE_KHR && pDestroyImage) {
+        pDestroyImage(eglGetCurrentDisplay(), egl_image);
+    }
+    egl_image = EGL_NO_IMAGE_KHR;
+    if (held) {
+        AImage_delete(held);
+        held = nullptr;
+    }
+}
+
+void ContextDestroy() {
+    DropImage();
+    if (tex) glDeleteTextures(1, &tex);
+    if (vbo) glDeleteBuffers(1, &vbo);
+    if (prog) glDeleteProgram(prog);
+    tex = vbo = prog = 0;
+}
+
+// Takes the newest finished frame from Eden (if there is one) and binds it to tex.
+void TakeNewestFrame() {
+    if (!reader || !pGetNativeClientBuffer || !pCreateImage || !pImageTargetTexture) return;
+    AImage* img = nullptr;
+    if (AImageReader_acquireLatestImage(reader, &img) != AMEDIA_OK || !img) return;
+    AHardwareBuffer* ahb = nullptr;
+    if (AImage_getHardwareBuffer(img, &ahb) != AMEDIA_OK || !ahb) {
+        AImage_delete(img);
+        return;
+    }
+    const EGLint attrs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
+    EGLImageKHR image = pCreateImage(eglGetCurrentDisplay(), EGL_NO_CONTEXT,
+                                     EGL_NATIVE_BUFFER_ANDROID, pGetNativeClientBuffer(ahb), attrs);
+    if (image == EGL_NO_IMAGE_KHR) {
+        AImage_delete(img);
+        return;
+    }
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, tex);
+    pImageTargetTexture(GL_TEXTURE_EXTERNAL_OES, image);
+    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    DropImage();
+    egl_image = image;
+    held = img;
+}
+
+void Present() {
+    TakeNewestFrame();
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(hw_render.get_current_framebuffer()));
+    glViewport(0, 0, out_w, out_h);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_CULL_FACE);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (held && prog) {
+        glUseProgram(prog);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, tex);
+        glUniform1i(glGetUniformLocation(prog, "img"), 0);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glDisableVertexAttribArray(0);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+        glUseProgram(0);
+    }
+    video_cb(RETRO_HW_FRAME_BUFFER_VALID, out_w, out_h, 0);
+}
+
+// ---------------------------------------------------------------- options
+
+const char* GetVar(const char* key) {
+    retro_variable v{key, nullptr};
+    if (env_cb && env_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &v) && v.value) return v.value;
+    return nullptr;
+}
+
+bool Is(const char* key, const char* value) {
+    const char* v = GetVar(key);
+    return v && std::strcmp(v, value) == 0;
+}
+
+float ResolutionScale() {
+    const char* v = GetVar("eden_resolution");
+    if (!v) return 1.0f;
+    const std::string s = v;
+    if (s == "0.5x") return 0.5f;
+    if (s == "0.75x") return 0.75f;
+    if (s == "1.5x") return 1.5f;
+    if (s == "2x") return 2.0f;
+    if (s == "3x") return 3.0f;
+    return 1.0f;
+}
+
+Settings::ResolutionSetup ResolutionSetting(float scale) {
+    if (scale == 0.5f) return Settings::ResolutionSetup::Res1_2X;
+    if (scale == 0.75f) return Settings::ResolutionSetup::Res3_4X;
+    if (scale == 1.5f) return Settings::ResolutionSetup::Res3_2X;
+    if (scale == 2.0f) return Settings::ResolutionSetup::Res2X;
+    if (scale == 3.0f) return Settings::ResolutionSetup::Res3X;
+    return Settings::ResolutionSetup::Res1X;
+}
+
+void ApplyOptions() {
+    const bool docked = Is("eden_docked", "Docked");
+    Settings::values.use_docked_mode.SetValue(docked ? Settings::ConsoleMode::Docked
+                                                     : Settings::ConsoleMode::Handheld);
+    const float scale = ResolutionScale();
+    Settings::values.resolution_setup.SetValue(ResolutionSetting(scale));
+    out_w = static_cast<u32>((docked ? 1920 : 1280) * scale);
+    out_h = static_cast<u32>((docked ? 1080 : 720) * scale);
+
+    const char* cpu = GetVar("eden_cpu_accuracy");
+    Settings::values.cpu_accuracy.SetValue(
+        cpu && std::strcmp(cpu, "Accurate") == 0 ? Settings::CpuAccuracy::Accurate
+        : cpu && std::strcmp(cpu, "Unsafe") == 0 ? Settings::CpuAccuracy::Unsafe
+                                                 : Settings::CpuAccuracy::Auto);
+    Settings::values.gpu_accuracy.SetValue(Is("eden_gpu_accuracy", "High") ? Settings::GpuAccuracy::High
+                                                                           : Settings::GpuAccuracy::Low);
+    Settings::values.use_asynchronous_shaders.SetValue(!Is("eden_async_shaders", "OFF"));
+    Settings::values.use_speed_limit.SetValue(!Is("eden_speed_limit", "OFF"));
+
+    Settings::values.renderer_backend.SetValue(Settings::RendererBackend::Vulkan);
+    Settings::values.vsync_mode.SetValue(Settings::VSyncMode::Fifo);
+    Settings::values.use_disk_shader_cache.SetValue(true);
+    Settings::values.sink_id.SetValue(Settings::AudioEngine::Auto);
+
+    // One controller, player 1. Handheld when undocked, Pro Controller when docked.
+    auto& players = Settings::values.players.GetValue();
+    players[0].connected = true;
+    players[0].controller_type = docked ? Settings::ControllerType::ProController
+                                        : Settings::ControllerType::Handheld;
+    players[0].vibration_enabled = false;
+    for (size_t i = 1; i < players.size(); ++i) players[i].connected = false;
+}
+
+// ---------------------------------------------------------------- input
+
+using VB = InputCommon::VirtualGamepad::VirtualButton;
+using VS = InputCommon::VirtualGamepad::VirtualStick;
+struct ButtonMap {
+    unsigned retro;
+    VB button;
+};
+constexpr ButtonMap kButtons[] = {
+    {RETRO_DEVICE_ID_JOYPAD_A, VB::ButtonA},        {RETRO_DEVICE_ID_JOYPAD_B, VB::ButtonB},
+    {RETRO_DEVICE_ID_JOYPAD_X, VB::ButtonX},        {RETRO_DEVICE_ID_JOYPAD_Y, VB::ButtonY},
+    {RETRO_DEVICE_ID_JOYPAD_L, VB::TriggerL},       {RETRO_DEVICE_ID_JOYPAD_R, VB::TriggerR},
+    {RETRO_DEVICE_ID_JOYPAD_L2, VB::TriggerZL},     {RETRO_DEVICE_ID_JOYPAD_R2, VB::TriggerZR},
+    {RETRO_DEVICE_ID_JOYPAD_L3, VB::StickL},        {RETRO_DEVICE_ID_JOYPAD_R3, VB::StickR},
+    {RETRO_DEVICE_ID_JOYPAD_START, VB::ButtonPlus}, {RETRO_DEVICE_ID_JOYPAD_SELECT, VB::ButtonMinus},
+    {RETRO_DEVICE_ID_JOYPAD_UP, VB::ButtonUp},      {RETRO_DEVICE_ID_JOYPAD_DOWN, VB::ButtonDown},
+    {RETRO_DEVICE_ID_JOYPAD_LEFT, VB::ButtonLeft},  {RETRO_DEVICE_ID_JOYPAD_RIGHT, VB::ButtonRight},
+};
+bool prev_buttons[32] = {};
+
+// The handheld controller is port 8 in Eden's virtual gamepad, the first player's other styles port 0.
+constexpr size_t kPorts[] = {0, 8};
+
+void PollInput() {
+    if (!input_state_cb || !input) return;
+    auto* pad = input->GetVirtualGamepad();
+    if (!pad) return;
+    for (const auto& m : kButtons) {
+        const bool down = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, m.retro) != 0;
+        const int id = static_cast<int>(m.button);
+        if (down != prev_buttons[id]) {
+            prev_buttons[id] = down;
+            for (size_t port : kPorts) pad->SetButtonState(port, m.button, down);
+        }
+    }
+    auto axis = [](unsigned index, unsigned id, float sign) {
+        return input_state_cb(0, RETRO_DEVICE_ANALOG, index, id) * sign / 32767.0f;
+    };
+    const float lx = axis(RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X, 1);
+    const float ly = axis(RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_Y, -1);
+    const float rx = axis(RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X, 1);
+    const float ry = axis(RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y, -1);
+    for (size_t port : kPorts) {
+        pad->SetStickPosition(port, VS::Left, lx, ly);
+        pad->SetStickPosition(port, VS::Right, rx, ry);
+    }
+}
+
+// ---------------------------------------------------------------- pause watchdog
+
+void WatchdogLoop() {
+    while (!watchdog_stop.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::scoped_lock lock(run_mutex);
+        if (loaded && !sys_paused && NowMs() - last_run_ms.load() > 300) {
+            sys->Pause();
+            sys_paused = true;
+            ALOG("paused (frontend stopped running frames)");
+        }
+    }
+}
+
+void CopyKeysIn() {
+    // ArmPlay puts prod.keys / title.keys in <system>/Eden/keys, which is already Eden's KeysDir.
+    // Also take them from <system>/keys or <system> itself if the user dropped them there.
+    const auto keys_dir = Common::FS::GetEdenPath(Common::FS::EdenPath::KeysDir);
+    std::error_code ec;
+    std::filesystem::create_directories(keys_dir, ec);
+    for (const auto& from : {std::filesystem::path(system_dir) / "keys", std::filesystem::path(system_dir)}) {
+        for (const char* name : {"prod.keys", "title.keys"}) {
+            const auto src = from / name;
+            const auto dst = keys_dir / name;
+            if (std::filesystem::exists(src, ec) && !std::filesystem::exists(dst, ec)) {
+                std::filesystem::copy_file(src, dst, ec);
+                ALOG("copied %s into Eden's keys folder", name);
+            }
+        }
+    }
+}
+
+} // namespace
+
+extern "C" {
+
+RETRO_API unsigned retro_api_version() {
+    return RETRO_API_VERSION;
+}
+
+RETRO_API void retro_set_environment(retro_environment_t cb) {
+    env_cb = cb;
+    static const retro_variable vars[] = {
+        {"eden_resolution", "Resolution; 1x|0.5x|0.75x|1.5x|2x|3x"},
+        {"eden_docked", "Console mode; Handheld|Docked"},
+        {"eden_gpu_accuracy", "GPU accuracy; Low|High"},
+        {"eden_cpu_accuracy", "CPU accuracy; Auto|Accurate|Unsafe"},
+        {"eden_async_shaders", "Build shaders in the background; ON|OFF"},
+        {"eden_speed_limit", "Speed limit; ON|OFF"},
+        {nullptr, nullptr},
+    };
+    cb(RETRO_ENVIRONMENT_SET_VARIABLES, (void*)vars);
+    bool no_game = false;
+    cb(RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME, &no_game);
+}
+
+RETRO_API void retro_set_video_refresh(retro_video_refresh_t cb) { video_cb = cb; }
+RETRO_API void retro_set_audio_sample(retro_audio_sample_t) {}
+RETRO_API void retro_set_audio_sample_batch(retro_audio_sample_batch_t cb) { audio_batch_cb = cb; }
+RETRO_API void retro_set_input_poll(retro_input_poll_t cb) { input_poll_cb = cb; }
+RETRO_API void retro_set_input_state(retro_input_state_t cb) { input_state_cb = cb; }
+
+RETRO_API void retro_get_system_info(retro_system_info* info) {
+    std::memset(info, 0, sizeof(*info));
+    info->library_name = "Eden";
+    info->library_version = "armplay";
+    info->valid_extensions = "nsp|xci|nca|nro|nso";
+    info->need_fullpath = true;
+    info->block_extract = true;
+}
+
+RETRO_API void retro_get_system_av_info(retro_system_av_info* info) {
+    std::memset(info, 0, sizeof(*info));
+    info->geometry.base_width = out_w;
+    info->geometry.base_height = out_h;
+    info->geometry.max_width = out_w;
+    info->geometry.max_height = out_h;
+    info->geometry.aspect_ratio = 16.0f / 9.0f;
+    info->timing.fps = 60.0;
+    info->timing.sample_rate = 48000.0;
+}
+
+RETRO_API void retro_init() {
+    const char* dir = nullptr;
+    if (env_cb && env_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &dir) && dir) system_dir = dir;
+    eden_dir = (std::filesystem::path(system_dir) / "Eden").string();
+    std::error_code ec;
+    std::filesystem::create_directories(eden_dir, ec);
+    Common::FS::SetAppDirectory(eden_dir);
+    ALOG("Eden folder: %s", eden_dir.c_str());
+
+    Common::Log::Initialize();
+    Common::Log::Start();
+
+    CopyKeysIn();
+    Core::Crypto::KeyManager::Instance().ReloadKeys();
+
+    sys = std::make_unique<Core::System>();
+    sys->Initialize();
+    input = std::make_unique<InputCommon::InputSubsystem>();
+    input->Initialize();
+
+    vfs = std::make_shared<FileSys::RealVfsFilesystem>();
+    sys->SetFilesystem(vfs);
+    sys->GetUserChannel().clear();
+    manual_provider = std::make_unique<FileSys::ManualContentProvider>();
+    sys->SetContentProvider(std::make_unique<FileSys::ContentProviderUnion>());
+    sys->RegisterContentProvider(FileSys::ContentProviderUnionSlot::FrontendManual, manual_provider.get());
+    sys->GetFileSystemController().CreateFactories(*vfs);
+}
+
+RETRO_API void retro_deinit() {
+    watchdog_stop = true;
+    if (watchdog.joinable()) watchdog.join();
+    input.reset();
+    sys.reset();
+    Common::Log::Stop();
+}
+
+RETRO_API bool retro_load_game(const retro_game_info* game) {
+    if (!game || !game->path || !sys) return false;
+    ApplyOptions();
+
+    hw_render.context_type = RETRO_HW_CONTEXT_OPENGLES3;
+    hw_render.version_major = 3;
+    hw_render.version_minor = 0;
+    hw_render.context_reset = ContextReset;
+    hw_render.context_destroy = ContextDestroy;
+    hw_render.bottom_left_origin = true;
+    hw_render.depth = false;
+    hw_render.stencil = false;
+    if (!env_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw_render)) {
+        ALOG("the frontend has no GLES3 context");
+        return false;
+    }
+
+    // The window Eden presents into.
+    if (AImageReader_newWithUsage(out_w, out_h, AIMAGE_FORMAT_RGBA_8888,
+                                  AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+                                      AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT,
+                                  4, &reader) != AMEDIA_OK) {
+        ALOG("could not make the image reader");
+        return false;
+    }
+    ANativeWindow* surface = nullptr;
+    AImageReader_getWindow(reader, &surface);
+
+    vulkan = std::make_shared<Common::DynamicLibrary>("libvulkan.so");
+    if (!vulkan->IsOpen()) {
+        ALOG("could not open libvulkan.so");
+        return false;
+    }
+    window = std::make_unique<ArmPlayWindow>(surface, out_w, out_h, vulkan);
+
+    sys->SetShuttingDown(false);
+    sys->ApplySettings();
+    Settings::LogSettings();
+    sys->HIDCore().ReloadInputDevices();
+
+    const std::string path = game->path;
+    if (const auto file = vfs->OpenFile(path, FileSys::OpenMode::Read)) {
+        manual_provider->AddEntriesFromContainer(file);
+    }
+
+    Service::AM::FrontendAppletParameters params{};
+    params.applet_id = Service::AM::AppletId::Application;
+    params.launch_type = Service::AM::LaunchType::FrontendInitiated;
+    const auto result = sys->Load(*window, path, params);
+    if (result != Core::SystemResultStatus::Success) {
+        ALOG("Eden could not load the game (status %u)", static_cast<unsigned>(result));
+        return false;
+    }
+    sys->GPU().Start();
+    sys->GetCpuManager().OnGpuReady();
+    sys->RegisterExitCallback([] { exit_requested = true; });
+
+    if (Settings::values.use_disk_shader_cache.GetValue()) {
+        sys->Renderer().ReadRasterizer()->LoadDiskResources(
+            sys->GetApplicationProcessProgramID(), std::stop_token{},
+            [](VideoCore::LoadCallbackStage, std::size_t, std::size_t) {});
+    }
+
+    {
+        std::scoped_lock lock(run_mutex);
+        last_run_ms = NowMs();
+        void(sys->Run());
+        sys_paused = false;
+        loaded = true;
+    }
+    watchdog_stop = false;
+    watchdog = std::thread(WatchdogLoop);
+    ALOG("running %s at %ux%u", path.c_str(), out_w, out_h);
+    return true;
+}
+
+RETRO_API bool retro_load_game_special(unsigned, const retro_game_info*, size_t) {
+    return false;
+}
+
+RETRO_API void retro_unload_game() {
+    watchdog_stop = true;
+    if (watchdog.joinable()) watchdog.join();
+    std::scoped_lock lock(run_mutex);
+    if (loaded) {
+        if (sys_paused) void(sys->Run());
+        sys->SetShuttingDown(true);
+        sys->ShutdownMainProcess();
+        loaded = false;
+    }
+    window.reset();
+    DropImage();
+    if (reader) {
+        AImageReader_delete(reader);
+        reader = nullptr;
+    }
+}
+
+RETRO_API void retro_run() {
+    last_run_ms = NowMs();
+    {
+        std::scoped_lock lock(run_mutex);
+        if (loaded && sys_paused) {
+            void(sys->Run());
+            sys_paused = false;
+            ALOG("resumed");
+        }
+    }
+    if (exit_requested.exchange(false)) {
+        env_cb(RETRO_ENVIRONMENT_SHUTDOWN, nullptr);
+    }
+    if (input_poll_cb) input_poll_cb();
+    PollInput();
+    Present();
+}
+
+RETRO_API void retro_reset() {}
+RETRO_API void retro_set_controller_port_device(unsigned, unsigned) {}
+RETRO_API size_t retro_serialize_size() { return 0; }
+RETRO_API bool retro_serialize(void*, size_t) { return false; }
+RETRO_API bool retro_unserialize(const void*, size_t) { return false; }
+RETRO_API void retro_cheat_reset() {}
+RETRO_API void retro_cheat_set(unsigned, bool, const char*) {}
+RETRO_API unsigned retro_get_region() { return RETRO_REGION_NTSC; }
+RETRO_API void* retro_get_memory_data(unsigned) { return nullptr; }
+RETRO_API size_t retro_get_memory_size(unsigned) { return 0; }
+
+} // extern "C"

@@ -1,0 +1,95 @@
+name: Build Eden core for ArmPlay
+
+# Builds Eden (from its own server) as a libretro core for Android arm64, with ArmPlay's changes from armplay/,
+# and publishes it as the release "armplay-latest". Runs every Monday, on every push to main, or by hand.
+on:
+  push:
+    branches: [ main ]
+    paths-ignore: [ 'README.md', '.github/workflows/snapshot.yml' ]
+  schedule:
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  NDK_VERSION: 30.0.16248370
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: armplay-eden
+
+      - name: Clone Eden
+        run: |
+          git clone --depth 1 https://git.eden-emu.dev/eden-emu/eden.git eden
+          cd eden && git log -1 --format='%H %ci %s' | tee ../eden-commit.txt
+
+      - name: Apply ArmPlay's changes
+        run: |
+          cd eden
+          python3 ../armplay-eden/armplay/apply_patch.py ../armplay-eden
+          git diff > ../armplay-changes.diff
+          git status --short
+
+      - name: Tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build ccache glslang-tools nasm
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}" > /dev/null
+          echo "NDK=$ANDROID_HOME/ndk/${NDK_VERSION}" >> $GITHUB_ENV
+          cmake --version | head -1
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/ccache
+            eden/.cache/cpm
+          key: eden-android-${{ github.run_id }}
+          restore-keys: eden-android-
+
+      - name: Configure
+        run: |
+          cd eden
+          export CPM_SOURCE_CACHE=$PWD/.cache/cpm
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30 -DANDROID_STL=c++_static -DANDROID_ARM_NEON=true \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DARMPLAY_LIBRETRO=ON -DCMAKE_C_FLAGS=-DARMPLAY_LIBRETRO -DCMAKE_CXX_FLAGS=-DARMPLAY_LIBRETRO \
+            -DENABLE_QT=0 -DENABLE_WEB_SERVICE=0 -DENABLE_UPDATE_CHECKER=OFF \
+            -DENABLE_LSFG=OFF -DENABLE_RESHADE=OFF -DYUZU_DOWNLOAD_ANDROID_VVL=OFF \
+            -DCPMUTIL_FORCE_BUNDLED=ON -DYUZU_USE_BUNDLED_FFMPEG=ON \
+            -DBUILD_TESTING=OFF -DYUZU_TESTS=OFF -DDYNARMIC_TESTS=OFF -DENABLE_WERROR=OFF
+
+      - name: Build
+        run: |
+          cd eden
+          ccache -z || true
+          cmake --build build --target eden_libretro -j$(nproc) 2>&1 | tail -400
+          test -f $(find build -name libeden_libretro_android.so | head -1)
+          ccache -s || true
+
+      - name: Package
+        run: |
+          so=$(find eden/build -name libeden_libretro_android.so | head -1)
+          mkdir out
+          $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-unneeded -o out/eden_libretro_android.so "$so"
+          ls -la out
+          cd out && zip -9 ../eden_libretro_android.so.zip eden_libretro_android.so && cd ..
+          mkdir src-changes && cp armplay-changes.diff eden-commit.txt src-changes/ && cp -r armplay-eden/armplay src-changes/
+          (cd src-changes && zip -qr ../source-changes.zip .)
+
+      - name: Publish release armplay-latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd armplay-eden
+          notes="Eden $(cut -c1-8 ../eden-commit.txt) built as a libretro core for ArmPlay (Android arm64). Eden is GPL-3.0-or-later; source-changes.zip has ArmPlay's changes and the Eden commit they apply to. Eden's source: https://git.eden-emu.dev/eden-emu/eden"
+          gh release delete armplay-latest --yes --cleanup-tag 2>/dev/null || true
+          gh release create armplay-latest ../eden_libretro_android.so.zip ../source-changes.zip --title "ArmPlay Eden core" --notes "$notes"
