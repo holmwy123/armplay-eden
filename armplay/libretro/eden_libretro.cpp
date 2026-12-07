@@ -57,6 +57,7 @@
 #include "core/cpu_manager.h"
 #include "core/perf_stats.h"
 #include "core/crypto/key_manager.h"
+#include "core/file_sys/content_archive.h"
 #include "core/file_sys/registered_cache.h"
 #include "core/file_sys/vfs/vfs_real.h"
 #include "core/hle/service/am/am_types.h"
