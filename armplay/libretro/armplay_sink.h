@@ -40,7 +40,7 @@ public:
 class ArmPlaySink final : public Sink {
 public:
     explicit ArmPlaySink(std::string_view) {}
-    ~ArmPlaySink() override { Instance() = nullptr; }
+    ~ArmPlaySink() override { if (Instance() == this) Instance() = nullptr; }
 
     static ArmPlaySink*& Instance() {
         static ArmPlaySink* s = nullptr;

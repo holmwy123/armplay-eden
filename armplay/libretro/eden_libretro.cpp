@@ -434,8 +434,9 @@ void ApplyOptions() {
         Settings::values.sink_id.SetValue(Settings::AudioEngine::Auto);
     } else {
         AudioCore::Sink::g_armplay_sink = [](std::string_view id) -> std::unique_ptr<AudioCore::Sink::Sink> {
+            // Eden makes its output sink first, then one for the microphone: the frontend pulls from the first
             auto sink = std::make_unique<AudioCore::Sink::ArmPlaySink>(id);
-            AudioCore::Sink::ArmPlaySink::Instance() = sink.get();
+            if (!AudioCore::Sink::ArmPlaySink::Instance()) AudioCore::Sink::ArmPlaySink::Instance() = sink.get();
             return sink;
         };
         Settings::values.sink_id.SetValue(Settings::AudioEngine::Null);
