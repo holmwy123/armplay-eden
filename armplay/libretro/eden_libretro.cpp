@@ -23,6 +23,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <cstdlib>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -72,6 +73,9 @@
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_base.h"
 
+#include "armplay_sink.h"
+#include "input_common/drivers/touch_screen.h"
+#include "network/network.h"
 #include "libretro.h"
 
 // common/device_power_state.cpp reads these on Android; Eden's own app sets them from Java.
@@ -138,6 +142,7 @@ std::atomic<bool> exit_requested{false};
 
 AImageReader* reader = nullptr;
 u32 out_w = 1280, out_h = 720;
+int num_players = 1;
 
 // pause watchdog
 std::mutex run_mutex;
@@ -421,15 +426,29 @@ void ApplyOptions() {
     Settings::values.renderer_backend.SetValue(Settings::RendererBackend::Vulkan);
     Settings::values.vsync_mode.SetValue(Settings::VSyncMode::Fifo);
     Settings::values.use_disk_shader_cache.SetValue(true);
-    Settings::values.sink_id.SetValue(Settings::AudioEngine::Auto);
+    // Sound: through ArmPlay (default), or straight to the device with Eden's own cubeb output
+    if (Is("eden_audio", "Device")) {
+        AudioCore::Sink::g_armplay_sink = nullptr;
+        Settings::values.sink_id.SetValue(Settings::AudioEngine::Auto);
+    } else {
+        AudioCore::Sink::g_armplay_sink = [](std::string_view id) -> std::unique_ptr<AudioCore::Sink::Sink> {
+            auto sink = std::make_unique<AudioCore::Sink::ArmPlaySink>(id);
+            AudioCore::Sink::ArmPlaySink::Instance() = sink.get();
+            return sink;
+        };
+        Settings::values.sink_id.SetValue(Settings::AudioEngine::Null);
+    }
 
-    // One controller, player 1. Handheld when undocked, Pro Controller when docked.
+    // Player 1: handheld when undocked, a Pro Controller when docked. Players 2-4 (ArmPlay's party guests, eden_players): Pro Controllers
+    const char* np = GetVar("eden_players");
+    num_players = np ? std::clamp(std::atoi(np), 1, 4) : 1;
     auto& players = Settings::values.players.GetValue();
-    players[0].connected = true;
-    players[0].controller_type = docked ? Settings::ControllerType::ProController
-                                        : Settings::ControllerType::Handheld;
-    players[0].vibration_enabled = false;
-    for (size_t i = 1; i < players.size(); ++i) players[i].connected = false;
+    for (size_t i = 0; i < players.size(); ++i) {
+        players[i].connected = i < size_t(num_players);
+        players[i].controller_type = (i == 0 && !docked) ? Settings::ControllerType::Handheld
+                                                         : Settings::ControllerType::ProController;
+        players[i].vibration_enabled = false;
+    }
 }
 
 // ---------------------------------------------------------------- input
@@ -450,33 +469,48 @@ constexpr ButtonMap kButtons[] = {
     {RETRO_DEVICE_ID_JOYPAD_UP, VB::ButtonUp},      {RETRO_DEVICE_ID_JOYPAD_DOWN, VB::ButtonDown},
     {RETRO_DEVICE_ID_JOYPAD_LEFT, VB::ButtonLeft},  {RETRO_DEVICE_ID_JOYPAD_RIGHT, VB::ButtonRight},
 };
-bool prev_buttons[32] = {};
-
-// The handheld controller is port 8 in Eden's virtual gamepad, the first player's other styles port 0.
-constexpr size_t kPorts[] = {0, 8};
+bool prev_buttons[4][32] = {};
+bool touching = false;
 
 void PollInput() {
     if (!input_state_cb || !input) return;
     auto* pad = input->GetVirtualGamepad();
     if (!pad) return;
-    for (const auto& m : kButtons) {
-        const bool down = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, m.retro) != 0;
-        const int id = static_cast<int>(m.button);
-        if (down != prev_buttons[id]) {
-            prev_buttons[id] = down;
-            for (size_t port : kPorts) pad->SetButtonState(port, m.button, down);
+    for (unsigned player = 0; player < unsigned(num_players); ++player) {
+        // Eden's virtual gamepad: port = player; player 1 also on port 8, the handheld controller's
+        auto send = [&](auto&& f) { f(size_t(player)); if (player == 0) f(size_t(8)); };
+        for (const auto& m : kButtons) {
+            const bool down = input_state_cb(player, RETRO_DEVICE_JOYPAD, 0, m.retro) != 0;
+            const int id = static_cast<int>(m.button);
+            if (down != prev_buttons[player][id]) {
+                prev_buttons[player][id] = down;
+                send([&](size_t port) { pad->SetButtonState(port, m.button, down); });
+            }
         }
+        auto axis = [&](unsigned index, unsigned id, float sign) {
+            return input_state_cb(player, RETRO_DEVICE_ANALOG, index, id) * sign / 32767.0f;
+        };
+        const float lx = axis(RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X, 1);
+        const float ly = axis(RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_Y, -1);
+        const float rx = axis(RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X, 1);
+        const float ry = axis(RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y, -1);
+        send([&](size_t port) {
+            pad->SetStickPosition(port, VS::Left, lx, ly);
+            pad->SetStickPosition(port, VS::Right, rx, ry);
+        });
     }
-    auto axis = [](unsigned index, unsigned id, float sign) {
-        return input_state_cb(0, RETRO_DEVICE_ANALOG, index, id) * sign / 32767.0f;
-    };
-    const float lx = axis(RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_X, 1);
-    const float ly = axis(RETRO_DEVICE_INDEX_ANALOG_LEFT, RETRO_DEVICE_ID_ANALOG_Y, -1);
-    const float rx = axis(RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X, 1);
-    const float ry = axis(RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y, -1);
-    for (size_t port : kPorts) {
-        pad->SetStickPosition(port, VS::Left, lx, ly);
-        pad->SetStickPosition(port, VS::Right, rx, ry);
+    // The touch screen: the frontend's pointer (-0x7fff..0x7fff over the picture) as Eden's finger 0 (0..1)
+    if (auto* ts = input->GetTouchScreen()) {
+        const bool down = input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED) != 0;
+        if (down) {
+            const float x = std::clamp((input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_X) + 32767) / 65534.0f, 0.0f, 1.0f);
+            const float y = std::clamp((input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_Y) + 32767) / 65534.0f, 0.0f, 1.0f);
+            if (touching) ts->TouchMoved(x, y, 0); else ts->TouchPressed(x, y, 0);
+            touching = true;
+        } else if (touching) {
+            ts->TouchReleased(0);
+            touching = false;
+        }
     }
 }
 
@@ -543,6 +577,8 @@ RETRO_API void retro_set_environment(retro_environment_t cb) {
         {"eden_cpu_accuracy", "CPU accuracy; Auto|Accurate|Unsafe"},
         {"eden_async_shaders", "Build shaders in the background; ON|OFF"},
         {"eden_speed_limit", "Speed limit; ON|OFF"},
+        {"eden_audio", "Sound; ArmPlay|Device"},
+        {"eden_players", "Players; 1|2|3|4"},
         {nullptr, nullptr},
     };
     cb(RETRO_ENVIRONMENT_SET_VARIABLES, (void*)vars);
@@ -592,6 +628,7 @@ RETRO_API void retro_init() {
     CopyKeysIn();
     Core::Crypto::KeyManager::Instance().ReloadKeys();
 
+    Network::Init();          // the room member Eden's local wireless (LDN) and sockets go through
     sys = std::make_unique<Core::System>();
     sys->Initialize();
     input = std::make_unique<InputCommon::InputSubsystem>();
@@ -611,6 +648,7 @@ RETRO_API void retro_deinit() {
     if (watchdog.joinable()) watchdog.join();
     input.reset();
     sys.reset();
+    Network::Shutdown();
     Common::Log::Stop();
 }
 
@@ -791,6 +829,13 @@ RETRO_API void retro_run() {
     if (input_poll_cb) input_poll_cb();
     PollInput();
     Present();
+    if (audio_batch_cb && loaded) {
+        if (auto* sink = AudioCore::Sink::ArmPlaySink::Instance()) {
+            static std::vector<s16> sound;
+            sink->Pull(sound, 800);          // 48000 Hz / 60 frames
+            audio_batch_cb(sound.data(), 800);
+        }
+    }
     if (++run_calls % 180 == 0) WriteStatus();
 }
 

@@ -27,3 +27,10 @@ edit('src/CMakeLists.txt',
 # 2. Eden's Android controller driver talks to its Java side (vibration thread, device list) through JNI.
 #    There is no Eden Java side inside ArmPlay, so leave that driver out; input comes in through the virtual gamepad.
 edit('src/input_common/main.cpp', '#ifdef __ANDROID__', '#if defined(__ANDROID__) && !defined(ARMPLAY_LIBRETRO)', count=5)
+
+# 3. Sound through the frontend: a hook in front of Eden's sink list (the core sets it and chooses the "null" engine)
+edit('src/audio_core/sink/sink_details.cpp',
+     'std::unique_ptr<Sink> CreateSinkFromID(Settings::AudioEngine sink_id, std::string_view device_id) {\n',
+     '#ifdef ARMPLAY_LIBRETRO\nstd::unique_ptr<Sink> (*g_armplay_sink)(std::string_view) = nullptr;\n#endif\n\n'
+     'std::unique_ptr<Sink> CreateSinkFromID(Settings::AudioEngine sink_id, std::string_view device_id) {\n'
+     '#ifdef ARMPLAY_LIBRETRO\n    if (g_armplay_sink && sink_id == Settings::AudioEngine::Null) {\n        return g_armplay_sink(device_id);\n    }\n#endif\n')
