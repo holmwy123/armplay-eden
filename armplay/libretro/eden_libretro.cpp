@@ -22,6 +22,7 @@
 #include "video_core/vulkan_common/vma.h"
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -58,6 +59,7 @@
 #include "core/file_sys/vfs/vfs_real.h"
 #include "core/hle/service/am/applet_manager.h"
 #include "core/hle/service/filesystem/filesystem.h"
+#include "core/loader/loader.h"
 #include "hid_core/hid_core.h"
 #include "input_common/drivers/virtual_gamepad.h"
 #include "input_common/main.h"
@@ -168,6 +170,7 @@ u64 frames_shown = 0, images_taken = 0, run_calls = 0;
 int last_acquire = 0, import_fails = 0;
 AHardwareBuffer_Desc last_desc{};
 std::string status_path;
+std::string extra_note;
 void WriteStatus(const char* note = nullptr);
 PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC pGetNativeClientBuffer = nullptr;
 PFNEGLCREATEIMAGEKHRPROC pCreateImage = nullptr;
@@ -350,6 +353,7 @@ void WriteStatus(const char* note) {
     }
     std::fprintf(f, "GL: program %s, error 0x%x, pixels drawn %06x %06x %06x %s\n", linked ? "linked" : "NOT linked",
                  last_gl_error, probe[0], probe[1], probe[2], gl_notes.c_str());
+    if (!extra_note.empty()) std::fprintf(f, "%s\n", extra_note.c_str());
     if (note) std::fprintf(f, "%s\n", note);
     std::fclose(f);
 }
@@ -646,6 +650,27 @@ RETRO_API bool retro_load_game(const retro_game_info* game) {
     const std::string path = game->path;
     if (const auto file = vfs->OpenFile(path, FileSys::OpenMode::Read)) {
         manual_provider->AddEntriesFromContainer(file);
+        // Updates and DLC kept beside the game (.nsp / .xci in the same folder) are added for this game only
+        u64 program_id = 0;
+        auto loader = Loader::GetLoader(*sys, file);
+        if (loader && loader->ReadProgramId(program_id) == Loader::ResultStatus::Success && program_id != 0) {
+            const u64 base = program_id & ~u64{0xFFF};
+            int added = 0, looked = 0;
+            std::error_code ec;
+            for (const auto& e : std::filesystem::directory_iterator(std::filesystem::path(path).parent_path(), ec)) {
+                if (!e.is_regular_file(ec) || e.path().string() == path) continue;
+                std::string ext = e.path().extension().string();
+                for (auto& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (ext != ".nsp" && ext != ".xci") continue;
+                looked++;
+                if (const auto extra = vfs->OpenFile(e.path().string(), FileSys::OpenMode::Read)) {
+                    if (manual_provider->AddEntriesFromContainer(extra, true, base)) added++;
+                }
+            }
+            extra_note = "updates and DLC: looked in " + std::to_string(added) + " of " + std::to_string(looked) +
+                         " .nsp/.xci files beside the game";
+            ALOG("%s", extra_note.c_str());
+        }
     }
 
     Service::AM::FrontendAppletParameters params{};
