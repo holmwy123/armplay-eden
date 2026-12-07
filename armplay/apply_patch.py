@@ -34,3 +34,24 @@ edit('src/audio_core/sink/sink_details.cpp',
      '#ifdef ARMPLAY_LIBRETRO\nstd::unique_ptr<Sink> (*g_armplay_sink)(std::string_view) = nullptr;\n#endif\n\n'
      'std::unique_ptr<Sink> CreateSinkFromID(Settings::AudioEngine sink_id, std::string_view device_id) {\n'
      '#ifdef ARMPLAY_LIBRETRO\n    if (g_armplay_sink && sink_id == Settings::AudioEngine::Null) {\n        return g_armplay_sink(device_id);\n    }\n#endif\n')
+
+# 4. Rumble: the virtual gamepad keeps what the game asks its motors for, per port, for the core to hand to the frontend
+edit('src/input_common/drivers/virtual_gamepad.h',
+     '#include "input_common/input_engine.h"\n',
+     '#include <array>\n#include <atomic>\n#include "input_common/input_engine.h"\n')
+edit('src/input_common/drivers/virtual_gamepad.h',
+     'private:\n',
+     '#ifdef ARMPLAY_LIBRETRO\n'
+     '    Common::Input::DriverResult SetVibration(const PadIdentifier& identifier,\n'
+     '                                             const Common::Input::VibrationStatus& vibration) override {\n'
+     '        const auto p = identifier.port % rumble_low.size();\n'
+     '        rumble_low[p] = vibration.low_amplitude;\n'
+     '        rumble_high[p] = vibration.high_amplitude;\n'
+     '        return Common::Input::DriverResult::Success;\n'
+     '    }\n'
+     '    bool IsVibrationEnabled(const PadIdentifier&) override {\n'
+     '        return true;\n'
+     '    }\n'
+     '    std::array<std::atomic<float>, 10> rumble_low{}, rumble_high{};\n'
+     '#endif\n\n'
+     'private:\n')

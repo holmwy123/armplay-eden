@@ -422,6 +422,8 @@ void ApplyOptions() {
                                                                            : Settings::GpuAccuracy::Low);
     Settings::values.use_asynchronous_shaders.SetValue(!Is("eden_async_shaders", "OFF"));
     Settings::values.use_speed_limit.SetValue(!Is("eden_speed_limit", "OFF"));
+    // Typing in games: the Switch's own keyboard from the firmware (default), or Eden's simple stand-in
+    Settings::values.swkbd_applet_mode.SetValue(Is("eden_keyboard", "Simple") ? Settings::AppletMode::HLE : Settings::AppletMode::LLE);
 
     Settings::values.renderer_backend.SetValue(Settings::RendererBackend::Vulkan);
     Settings::values.vsync_mode.SetValue(Settings::VSyncMode::Fifo);
@@ -447,7 +449,7 @@ void ApplyOptions() {
         players[i].connected = i < size_t(num_players);
         players[i].controller_type = (i == 0 && !docked) ? Settings::ControllerType::Handheld
                                                          : Settings::ControllerType::ProController;
-        players[i].vibration_enabled = false;
+        players[i].vibration_enabled = true;
     }
 }
 
@@ -470,6 +472,34 @@ constexpr ButtonMap kButtons[] = {
     {RETRO_DEVICE_ID_JOYPAD_LEFT, VB::ButtonLeft},  {RETRO_DEVICE_ID_JOYPAD_RIGHT, VB::ButtonRight},
 };
 bool prev_buttons[4][32] = {};
+retro_rumble_interface rumble_if{};
+retro_sensor_interface sensor_if{};
+u16 rumble_sent[4][2] = {};
+int64_t motion_at_us = 0;
+
+// The game's rumble, per player, to the frontend (strong motor: the low band, weak: the high band; player 1 also the handheld's)
+void SendRumble(InputCommon::VirtualGamepad* pad) {
+    if (!rumble_if.set_rumble_state) return;
+    for (unsigned p = 0; p < unsigned(num_players); ++p) {
+        float lo = pad->rumble_low[p], hi = pad->rumble_high[p];
+        if (p == 0) { lo = std::max(lo, pad->rumble_low[8].load()); hi = std::max(hi, pad->rumble_high[8].load()); }
+        const u16 strong = static_cast<u16>(std::clamp(lo, 0.0f, 1.0f) * 65535.0f);
+        const u16 weak = static_cast<u16>(std::clamp(hi, 0.0f, 1.0f) * 65535.0f);
+        if (strong != rumble_sent[p][0]) { rumble_sent[p][0] = strong; rumble_if.set_rumble_state(p, RETRO_RUMBLE_STRONG, strong); }
+        if (weak != rumble_sent[p][1]) { rumble_sent[p][1] = weak; rumble_if.set_rumble_state(p, RETRO_RUMBLE_WEAK, weak); }
+    }
+}
+
+// The phone's motion (ArmPlay hands it over already turned the way Eden's Android app does: accel in g, gyro as Eden takes it)
+void SendMotion(InputCommon::VirtualGamepad* pad) {
+    if (!sensor_if.get_sensor_input) return;
+    const int64_t now = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    const u64 dt = motion_at_us ? u64(now - motion_at_us) : 16666;
+    motion_at_us = now;
+    float v[6];
+    for (unsigned i = 0; i < 6; ++i) v[i] = sensor_if.get_sensor_input(0, RETRO_SENSOR_ACCELEROMETER_X + i);
+    for (size_t port : {size_t(0), size_t(8)}) pad->SetMotionState(port, dt, v[3], v[4], v[5], v[0], v[1], v[2]);
+}
 bool touching = false;
 
 void PollInput() {
@@ -499,6 +529,8 @@ void PollInput() {
             pad->SetStickPosition(port, VS::Right, rx, ry);
         });
     }
+    SendRumble(pad);
+    SendMotion(pad);
     // The touch screen: the frontend's pointer (-0x7fff..0x7fff over the picture) as Eden's finger 0 (0..1)
     if (auto* ts = input->GetTouchScreen()) {
         const bool down = input_state_cb(0, RETRO_DEVICE_POINTER, 0, RETRO_DEVICE_ID_POINTER_PRESSED) != 0;
@@ -579,6 +611,7 @@ RETRO_API void retro_set_environment(retro_environment_t cb) {
         {"eden_speed_limit", "Speed limit; ON|OFF"},
         {"eden_audio", "Sound; ArmPlay|Device"},
         {"eden_players", "Players; 1|2|3|4"},
+        {"eden_keyboard", "Keyboard in games; Switch|Simple"},
         {nullptr, nullptr},
     };
     cb(RETRO_ENVIRONMENT_SET_VARIABLES, (void*)vars);
@@ -667,6 +700,14 @@ RETRO_API bool retro_load_game(const retro_game_info* game) {
     if (!env_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &hw_render)) {
         ALOG("the frontend has no GLES3 context");
         return false;
+    }
+
+    rumble_if = {};
+    env_cb(RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE, &rumble_if);
+    sensor_if = {};
+    if (env_cb(RETRO_ENVIRONMENT_GET_SENSOR_INTERFACE, &sensor_if) && sensor_if.set_sensor_state) {
+        sensor_if.set_sensor_state(0, RETRO_SENSOR_ACCELEROMETER_ENABLE, 60);
+        sensor_if.set_sensor_state(0, RETRO_SENSOR_GYROSCOPE_ENABLE, 60);
     }
 
     // The window Eden presents into.
