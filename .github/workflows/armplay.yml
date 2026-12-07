@@ -81,6 +81,10 @@ jobs:
           mkdir out
           $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-unneeded -o out/eden_libretro_android.so "$so"
           ls -la out
+          nm=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm
+          $nm -D --defined-only out/eden_libretro_android.so | grep " retro_" | tee exports.txt
+          grep -q " retro_run$" exports.txt && grep -q " retro_load_game$" exports.txt
+          $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf -d out/eden_libretro_android.so | grep NEEDED
           cd out && zip -9 ../eden_libretro_android.so.zip eden_libretro_android.so && cd ..
           mkdir src-changes && cp armplay-changes.diff eden-commit.txt src-changes/ && cp -r armplay-eden/armplay src-changes/
           (cd src-changes && zip -qr ../source-changes.zip .)
