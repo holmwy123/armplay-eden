@@ -1,0 +1,32 @@
+name: Eden source snapshot (for reading)
+
+# Fetches Eden's current source from its own server and uploads src/ (plus its build files) as an artifact, so the
+# libretro front end can be written against today's code. Nothing is built here.
+on:
+  push:
+    branches: [ main ]
+    paths: [ '.github/workflows/snapshot.yml' ]
+  workflow_dispatch:
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Clone Eden
+        run: |
+          git clone --depth 1 https://git.eden-emu.dev/eden-emu/eden.git eden
+          cd eden && git log -1 --format='%H %ci %s' | tee ../eden-commit.txt
+      - name: Pack the source
+        run: |
+          cd eden
+          tar --exclude='src/android/app/src/main/res' --exclude='*.png' --exclude='*.ttf' --exclude='src/dynarmic/tests' \
+              -czf ../eden-src.tar.gz src CMakeLists.txt CMakePresets.json cmake .ci docs externals/CMakeLists.txt 2>/dev/null || \
+          tar --exclude='*.png' -czf ../eden-src.tar.gz src CMakeLists.txt cmake
+          ls -la ../eden-src.tar.gz
+      - uses: actions/upload-artifact@v6
+        with:
+          name: eden-src
+          path: |
+            eden-src.tar.gz
+            eden-commit.txt
+          retention-days: 7
