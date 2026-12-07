@@ -1,0 +1,1 @@
+a792d808f443b1736b8591137c92205b60be0e46 2026-12-06 23:21:59 +0100 [android] fix quick settings crash during state restoration (#4896)
