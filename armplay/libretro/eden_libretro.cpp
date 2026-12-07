@@ -155,7 +155,11 @@ int64_t NowMs() {
 
 // ---------------------------------------------------------------- GLES side
 
-GLuint prog = 0, vbo = 0, tex = 0;
+GLuint prog = 0, vbo = 0, vao = 0, tex = 0;
+std::string gl_notes;          // shader / link problems, for the status file
+GLint linked = 0;
+u32 probe[3] = {};             // pixels read back from the frontend's framebuffer after drawing (left, centre, right)
+GLenum last_gl_error = 0;
 EGLImageKHR egl_image = EGL_NO_IMAGE_KHR;
 AImage* held = nullptr; // the image currently on screen; given back when a newer one arrives
 
@@ -198,6 +202,7 @@ GLuint Compile(GLenum type, const char* src) {
         char log[512] = {};
         glGetShaderInfoLog(s, sizeof(log), nullptr, log);
         ALOG("shader error: %s", log);
+        gl_notes += std::string("shader: ") + log + " ";
     }
     return s;
 }
@@ -216,6 +221,12 @@ void ContextReset() {
     glAttachShader(prog, vs);
     glAttachShader(prog, fs);
     glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        char log[512] = {};
+        glGetProgramInfoLog(prog, sizeof(log), nullptr, log);
+        gl_notes += std::string("link: ") + log + " ";
+    }
     glDeleteShader(vs);
     glDeleteShader(fs);
 
@@ -224,6 +235,12 @@ void ContextReset() {
     glBindBuffer(GL_ARRAY_BUFFER, vbo);
     glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
     glGenTextures(1, &tex);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+    glBindVertexArray(0);
     if (!(pGetNativeClientBuffer && pCreateImage && pImageTargetTexture)) WriteStatus("GL: image import calls missing");
     ALOG("GL ready (image import %s)", pGetNativeClientBuffer && pCreateImage && pImageTargetTexture ? "yes" : "MISSING");
 }
@@ -243,6 +260,7 @@ void ContextDestroy() {
     DropImage();
     if (tex) glDeleteTextures(1, &tex);
     if (vbo) glDeleteBuffers(1, &vbo);
+    if (vao) glDeleteVertexArrays(1, &vao);
     if (prog) glDeleteProgram(prog);
     tex = vbo = prog = 0;
 }
@@ -286,6 +304,8 @@ void Present() {
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_CULL_FACE);
+    glDisable(GL_STENCIL_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     if (held && prog) {
@@ -293,12 +313,20 @@ void Present() {
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_EXTERNAL_OES, tex);
         glUniform1i(glGetUniformLocation(prog, "img"), 0);
-        glBindBuffer(GL_ARRAY_BUFFER, vbo);
-        glEnableVertexAttribArray(0);
-        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+        glBindVertexArray(vao);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glBindVertexArray(0);
         frames_shown++;
-        glDisableVertexAttribArray(0);
+        if (frames_shown % 180 == 1) {
+            // what actually landed in the frontend's picture: three pixels across the middle
+            const GLint xs[3] = {GLint(out_w / 4), GLint(out_w / 2), GLint(out_w * 3 / 4)};
+            for (int i = 0; i < 3; ++i) {
+                u8 px[4] = {};
+                glReadPixels(xs[i], out_h / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+                probe[i] = (u32(px[0]) << 16) | (u32(px[1]) << 8) | px[2];
+            }
+            last_gl_error = glGetError();
+        }
         glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
         glUseProgram(0);
     }
@@ -318,6 +346,8 @@ void WriteStatus(const char* note) {
         const auto perf = sys->GetAndResetPerfStats();
         std::fprintf(f, "game fps %.1f, emulation speed %.0f%%\n", perf.average_game_fps, perf.emulation_speed * 100.0);
     }
+    std::fprintf(f, "GL: program %s, error 0x%x, pixels drawn %06x %06x %06x %s\n", linked ? "linked" : "NOT linked",
+                 last_gl_error, probe[0], probe[1], probe[2], gl_notes.c_str());
     if (note) std::fprintf(f, "%s\n", note);
     std::fclose(f);
 }
