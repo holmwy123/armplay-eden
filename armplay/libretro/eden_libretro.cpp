@@ -17,6 +17,10 @@
 // Audio goes straight to the device through Eden's own cubeb sink.
 // Save states are not offered: Eden has none.
 
+// Each of Eden's front ends compiles the Vulkan memory allocator once; this is the one for the core.
+#define VMA_IMPLEMENTATION
+#include "video_core/vulkan_common/vma.h"
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>

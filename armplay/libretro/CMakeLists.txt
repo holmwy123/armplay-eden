@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: Copyright 2026 ArmPlay
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-add_library(eden_libretro SHARED eden_libretro.cpp libretro.h)
-target_include_directories(eden_libretro PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+# android_settings.cpp: Eden's Android-only settings (video_core reads one of them), taken from its Android app as is
+add_library(eden_libretro SHARED eden_libretro.cpp libretro.h ${CMAKE_CURRENT_SOURCE_DIR}/../android/app/src/main/jni/android_settings.cpp)
+target_include_directories(eden_libretro PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../android/app/src/main/jni ${CMAKE_CURRENT_SOURCE_DIR}/../android/app/src/main)
 target_link_libraries(eden_libretro PRIVATE audio_core common core input_common hid_core frontend_common video_core network)
 target_link_libraries(eden_libretro PRIVATE ${FFmpeg_LIBRARIES} OpenSSL::SSL)
 target_link_libraries(eden_libretro PRIVATE android mediandk nativewindow EGL GLESv3 log)
