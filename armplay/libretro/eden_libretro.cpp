@@ -138,6 +138,14 @@ bool sys_paused = false;
 std::thread watchdog;
 std::atomic<bool> watchdog_stop{false};
 
+// Eden's GPU thread waits for a free buffer before it draws a frame. Only retro_run hands buffers back, so when the frontend stops
+// calling it (pause menu, closing) Eden would wait forever, and pausing or closing it would wait on Eden. While retro_run isn't
+// coming, the drain thread takes Eden's frames and gives them straight back.
+std::mutex reader_mutex;
+std::thread drain;
+std::atomic<bool> drain_stop{false};
+std::atomic<bool> force_drain{false};
+
 int64_t NowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
@@ -149,6 +157,13 @@ int64_t NowMs() {
 GLuint prog = 0, vbo = 0, tex = 0;
 EGLImageKHR egl_image = EGL_NO_IMAGE_KHR;
 AImage* held = nullptr; // the image currently on screen; given back when a newer one arrives
+
+// What ArmPlay's Party log shows: written to <system>/Eden/armplay.txt every few seconds
+u64 frames_shown = 0, images_taken = 0, run_calls = 0;
+int last_acquire = 0, import_fails = 0;
+AHardwareBuffer_Desc last_desc{};
+std::string status_path;
+void WriteStatus(const char* note = nullptr);
 PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC pGetNativeClientBuffer = nullptr;
 PFNEGLCREATEIMAGEKHRPROC pCreateImage = nullptr;
 PFNEGLDESTROYIMAGEKHRPROC pDestroyImage = nullptr;
@@ -208,6 +223,7 @@ void ContextReset() {
     glBindBuffer(GL_ARRAY_BUFFER, vbo);
     glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
     glGenTextures(1, &tex);
+    if (!(pGetNativeClientBuffer && pCreateImage && pImageTargetTexture)) WriteStatus("GL: image import calls missing");
     ALOG("GL ready (image import %s)", pGetNativeClientBuffer && pCreateImage && pImageTargetTexture ? "yes" : "MISSING");
 }
 
@@ -234,16 +250,21 @@ void ContextDestroy() {
 void TakeNewestFrame() {
     if (!reader || !pGetNativeClientBuffer || !pCreateImage || !pImageTargetTexture) return;
     AImage* img = nullptr;
-    if (AImageReader_acquireLatestImage(reader, &img) != AMEDIA_OK || !img) return;
+    std::scoped_lock rlock(reader_mutex);
+    last_acquire = AImageReader_acquireLatestImage(reader, &img);
+    if (last_acquire != AMEDIA_OK || !img) return;
     AHardwareBuffer* ahb = nullptr;
     if (AImage_getHardwareBuffer(img, &ahb) != AMEDIA_OK || !ahb) {
         AImage_delete(img);
         return;
     }
+    AHardwareBuffer_describe(ahb, &last_desc);
+    images_taken++;
     const EGLint attrs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
     EGLImageKHR image = pCreateImage(eglGetCurrentDisplay(), EGL_NO_CONTEXT,
                                      EGL_NATIVE_BUFFER_ANDROID, pGetNativeClientBuffer(ahb), attrs);
     if (image == EGL_NO_IMAGE_KHR) {
+        import_fails++;
         AImage_delete(img);
         return;
     }
@@ -275,11 +296,29 @@ void Present() {
         glEnableVertexAttribArray(0);
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        frames_shown++;
         glDisableVertexAttribArray(0);
         glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
         glUseProgram(0);
     }
     video_cb(RETRO_HW_FRAME_BUFFER_VALID, out_w, out_h, 0);
+}
+
+void WriteStatus(const char* note) {
+    if (status_path.empty()) return;
+    FILE* f = std::fopen(status_path.c_str(), "w");
+    if (!f) return;
+    std::fprintf(f, "window %ux%u, frames from Eden %llu, images taken %llu, drawn %llu, retro_run %llu\n", out_w, out_h,
+                 (unsigned long long)(window ? window->frames.load() : 0), (unsigned long long)images_taken,
+                 (unsigned long long)frames_shown, (unsigned long long)run_calls);
+    std::fprintf(f, "last image %ux%u format %u, last acquire result %d, import failures %d, paused %d\n", last_desc.width,
+                 last_desc.height, last_desc.format, last_acquire, import_fails, sys_paused ? 1 : 0);
+    if (sys && loaded) {
+        const auto perf = sys->GetAndResetPerfStats();
+        std::fprintf(f, "game fps %.1f, emulation speed %.0f%%\n", perf.average_game_fps, perf.emulation_speed * 100.0);
+    }
+    if (note) std::fprintf(f, "%s\n", note);
+    std::fclose(f);
 }
 
 // ---------------------------------------------------------------- options
@@ -411,6 +450,20 @@ void WatchdogLoop() {
     }
 }
 
+void DrainLoop() {
+    while (!drain_stop.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        if (!force_drain.load() && NowMs() - last_run_ms.load() < 100) continue;
+        std::scoped_lock rlock(reader_mutex);
+        if (!reader) continue;
+        AImage* img = nullptr;
+        while (AImageReader_acquireNextImage(reader, &img) == AMEDIA_OK && img) {
+            AImage_delete(img);
+            img = nullptr;
+        }
+    }
+}
+
 void CopyKeysIn() {
     // ArmPlay puts prod.keys / title.keys in <system>/Eden/keys, which is already Eden's KeysDir.
     // Also take them from <system>/keys or <system> itself if the user dropped them there.
@@ -486,6 +539,7 @@ RETRO_API void retro_init() {
     std::error_code ec;
     std::filesystem::create_directories(eden_dir, ec);
     Common::FS::SetAppDirectory(eden_dir);
+    status_path = (std::filesystem::path(eden_dir) / "armplay.txt").string();
     ALOG("Eden folder: %s", eden_dir.c_str());
 
     Common::Log::Initialize();
@@ -567,6 +621,7 @@ RETRO_API bool retro_load_game(const retro_game_info* game) {
     const auto result = sys->Load(*window, path, params);
     if (result != Core::SystemResultStatus::Success) {
         ALOG("Eden could not load the game (status %u)", static_cast<unsigned>(result));
+        WriteStatus(("Eden could not load the game, status " + std::to_string(static_cast<unsigned>(result))).c_str());
         return false;
     }
     sys->GPU().Start();
@@ -588,6 +643,9 @@ RETRO_API bool retro_load_game(const retro_game_info* game) {
     }
     watchdog_stop = false;
     watchdog = std::thread(WatchdogLoop);
+    drain_stop = false;
+    force_drain = false;
+    drain = std::thread(DrainLoop);
     ALOG("running %s at %ux%u", path.c_str(), out_w, out_h);
     return true;
 }
@@ -597,8 +655,10 @@ RETRO_API bool retro_load_game_special(unsigned, const retro_game_info*, size_t)
 }
 
 RETRO_API void retro_unload_game() {
+    force_drain = true;
     watchdog_stop = true;
     if (watchdog.joinable()) watchdog.join();
+    WriteStatus("closing");
     std::scoped_lock lock(run_mutex);
     if (loaded) {
         if (sys_paused) void(sys->Run());
@@ -606,6 +666,8 @@ RETRO_API void retro_unload_game() {
         sys->ShutdownMainProcess();
         loaded = false;
     }
+    drain_stop = true;
+    if (drain.joinable()) drain.join();
     window.reset();
     DropImage();
     if (reader) {
@@ -630,6 +692,7 @@ RETRO_API void retro_run() {
     if (input_poll_cb) input_poll_cb();
     PollInput();
     Present();
+    if (++run_calls % 180 == 0) WriteStatus();
 }
 
 RETRO_API void retro_reset() {}
