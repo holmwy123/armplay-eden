@@ -19,9 +19,10 @@ jobs:
       - name: Pack the source
         run: |
           cd eden
-          tar --exclude='src/android/app/src/main/res' --exclude='*.png' --exclude='*.ttf' --exclude='src/dynarmic/tests' \
-              -czf ../eden-src.tar.gz src CMakeLists.txt CMakePresets.json cmake .ci docs externals/CMakeLists.txt 2>/dev/null || \
-          tar --exclude='*.png' -czf ../eden-src.tar.gz src CMakeLists.txt cmake
+          ls -la
+          paths=$(ls -d src CMakeLists.txt CMakeModules CMakePresets.json cmake .ci docs externals tools 2>/dev/null)
+          tar --exclude='src/android/app/src/main/res' --exclude='*.png' --exclude='*.ttf' --exclude='*.ogg' --exclude='src/dynarmic/tests' \
+              -czf ../eden-src.tar.gz $paths
           ls -la ../eden-src.tar.gz
       - uses: actions/upload-artifact@v6
         with:
