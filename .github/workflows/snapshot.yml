@@ -20,7 +20,7 @@ jobs:
         run: |
           cd eden
           ls -la
-          paths=$(ls -d src CMakeLists.txt CMakeModules CMakePresets.json cmake .ci docs externals tools 2>/dev/null)
+          paths=$(ls -d src CMakeLists.txt CMakeModules cpmfile.json .patch .ci .github .forgejo docs externals tools AGENTS.md 2>/dev/null || true)
           tar --exclude='src/android/app/src/main/res' --exclude='*.png' --exclude='*.ttf' --exclude='*.ogg' --exclude='src/dynarmic/tests' \
               -czf ../eden-src.tar.gz $paths
           ls -la ../eden-src.tar.gz
