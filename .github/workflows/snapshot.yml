@@ -1,12 +1,15 @@
 name: Eden source snapshot (for reading)
 
-# Fetches Eden's current source from its own server and uploads src/ (plus its build files) as an artifact, so the
-# libretro front end can be written against today's code. Nothing is built here.
+# Fetches Eden's current source from its own server and pushes it (without its git history) to the branch
+# "eden-upstream" of this repo, so the libretro front end can be written against today's code. Nothing is built here.
 on:
   push:
     branches: [ main ]
     paths: [ '.github/workflows/snapshot.yml' ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   snapshot:
@@ -16,18 +19,16 @@ jobs:
         run: |
           git clone --depth 1 https://git.eden-emu.dev/eden-emu/eden.git eden
           cd eden && git log -1 --format='%H %ci %s' | tee ../eden-commit.txt
-      - name: Pack the source
+      - name: Push to eden-upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           cd eden
-          ls -la
-          paths=$(ls -d src CMakeLists.txt CMakeModules cpmfile.json .patch .ci .github .forgejo docs externals tools AGENTS.md 2>/dev/null || true)
-          tar --exclude='src/android/app/src/main/res' --exclude='*.png' --exclude='*.ttf' --exclude='*.ogg' --exclude='src/dynarmic/tests' \
-              -czf ../eden-src.tar.gz $paths
-          ls -la ../eden-src.tar.gz
-      - uses: actions/upload-artifact@v6
-        with:
-          name: eden-src
-          path: |
-            eden-src.tar.gz
-            eden-commit.txt
-          retention-days: 7
+          rm -rf .git .github .forgejo
+          find . -name '*.png' -o -name '*.ttf' -o -name '*.ogg' -o -name '*.jpg' -o -name '*.ico' -o -name '*.webp' | xargs rm -f
+          rm -rf src/dynarmic/tests src/android/app/src/main/res
+          cp ../eden-commit.txt EDEN_COMMIT.txt
+          git init -q -b eden-upstream
+          git config user.name "armplay-bot"; git config user.email "armplay-bot@users.noreply.github.com"
+          git add -A && git commit -qm "Eden $(cut -c1-8 EDEN_COMMIT.txt)"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" eden-upstream
