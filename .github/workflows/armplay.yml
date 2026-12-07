@@ -71,7 +71,7 @@ jobs:
         run: |
           cd eden
           ccache -z || true
-          cmake --build build --target eden_libretro -j$(nproc) 2>&1 | tail -400
+          cmake --build build --target eden_libretro hook_impl main_hook file_redirect_hook gsl_alloc_hook -j$(nproc) 2>&1 | tail -400
           test -f $(find build -name libeden_libretro_android.so | head -1)
           ccache -s || true
 
@@ -85,7 +85,12 @@ jobs:
           $nm -D --defined-only out/eden_libretro_android.so | grep " retro_" | tee exports.txt
           grep -q " retro_run$" exports.txt && grep -q " retro_load_game$" exports.txt
           $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf -d out/eden_libretro_android.so | grep NEEDED
-          cd out && zip -9 ../eden_libretro_android.so.zip eden_libretro_android.so && cd ..
+          # libadrenotools' hook libraries, for custom GPU drivers: they go beside the core
+          for h in hook_impl main_hook file_redirect_hook gsl_alloc_hook; do
+            f=$(find eden/build -name "lib$h.so" | head -1); test -n "$f" && $NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip --strip-unneeded -o out/lib$h.so "$f"
+          done
+          ls -la out
+          cd out && zip -9 ../eden_libretro_android.so.zip eden_libretro_android.so lib*.so && cd ..
           mkdir src-changes && cp armplay-changes.diff eden-commit.txt src-changes/ && cp -r armplay-eden/armplay src-changes/
           (cd src-changes && zip -qr ../source-changes.zip .)
 

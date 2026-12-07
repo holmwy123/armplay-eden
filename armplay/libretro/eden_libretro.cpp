@@ -33,6 +33,8 @@
 #include <thread>
 
 #include <android/hardware_buffer.h>
+#include <adrenotools/driver.h>
+#include <dlfcn.h>
 #include <android/log.h>
 #include <android/native_window.h>
 #include <media/NdkImage.h>
@@ -57,7 +59,9 @@
 #include "core/crypto/key_manager.h"
 #include "core/file_sys/registered_cache.h"
 #include "core/file_sys/vfs/vfs_real.h"
+#include "core/hle/service/am/am_types.h"
 #include "core/hle/service/am/applet_manager.h"
+#include "core/hle/service/am/frontend/applets.h"
 #include "core/hle/service/filesystem/filesystem.h"
 #include "core/loader/loader.h"
 #include "hid_core/hid_core.h"
@@ -171,6 +175,7 @@ int last_acquire = 0, import_fails = 0;
 AHardwareBuffer_Desc last_desc{};
 std::string status_path;
 std::string extra_note;
+std::string driver_note;
 void WriteStatus(const char* note = nullptr);
 PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC pGetNativeClientBuffer = nullptr;
 PFNEGLCREATEIMAGEKHRPROC pCreateImage = nullptr;
@@ -353,6 +358,7 @@ void WriteStatus(const char* note) {
     }
     std::fprintf(f, "GL: program %s, error 0x%x, pixels drawn %06x %06x %06x %s\n", linked ? "linked" : "NOT linked",
                  last_gl_error, probe[0], probe[1], probe[2], gl_notes.c_str());
+    if (!driver_note.empty()) std::fprintf(f, "%s\n", driver_note.c_str());
     if (!extra_note.empty()) std::fprintf(f, "%s\n", extra_note.c_str());
     if (note) std::fprintf(f, "%s\n", note);
     std::fclose(f);
@@ -635,7 +641,24 @@ RETRO_API bool retro_load_game(const retro_game_info* game) {
     ANativeWindow* surface = nullptr;
     AImageReader_getWindow(reader, &surface);
 
-    vulkan = std::make_shared<Common::DynamicLibrary>("libvulkan.so");
+    // The graphics driver: the phone's own, or a Turnip build ArmPlay downloaded (eden_gpu_driver = the driver's .so), loaded with
+    // libadrenotools like the Eden app does. Its hook libraries come in the core's zip and sit beside the core.
+    void* driver = nullptr;
+    driver_note = "driver: the phone's own";
+    if (const char* d = GetVar("eden_gpu_driver"); d && *d && std::filesystem::exists(d)) {
+        Dl_info info{};
+        dladdr(reinterpret_cast<void*>(&retro_load_game), &info);
+        const std::string hook_dir = info.dli_fname ? std::filesystem::path(info.dli_fname).parent_path().string() + "/" : "";
+        const std::filesystem::path dp(d);
+        const std::string ddir = dp.parent_path().string() + "/";
+        const std::string dname = dp.filename().string();
+        driver = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, nullptr, hook_dir.c_str(), ddir.c_str(),
+                                            dname.c_str(), nullptr, nullptr);
+        driver_note = driver ? "driver: " + ddir + dname : "driver: " + std::string(d) + " didn't load (" + (dlerror() ? "dlopen error" : "?") +
+                                                               "), using the phone's own";
+        ALOG("%s", driver_note.c_str());
+    }
+    vulkan = driver ? std::make_shared<Common::DynamicLibrary>(driver) : std::make_shared<Common::DynamicLibrary>("libvulkan.so");
     if (!vulkan->IsOpen()) {
         ALOG("could not open libvulkan.so");
         return false;
@@ -647,8 +670,28 @@ RETRO_API bool retro_load_game(const retro_game_info* game) {
     Settings::LogSettings();
     sys->HIDCore().ReloadInputDevices();
 
-    const std::string path = game->path;
-    if (const auto file = vfs->OpenFile(path, FileSys::OpenMode::Read)) {
+    std::string path = game->path;
+    Service::AM::FrontendAppletParameters params{};
+    params.applet_id = Service::AM::AppletId::Application;
+    params.launch_type = Service::AM::LaunchType::FrontendInitiated;
+    // ArmPlay's "Switch home menu": a file ending .qlaunch starts the console's own home menu from the installed firmware instead
+    const bool home = path.size() > 8 && path.compare(path.size() - 8, 8, ".qlaunch") == 0;
+    if (home) {
+        constexpr u64 qlaunch = static_cast<u64>(Service::AM::AppletProgramId::QLaunch);
+        auto nand = sys->GetFileSystemController().GetSystemNANDContents();
+        auto nca = nand ? nand->GetEntry(qlaunch, FileSys::ContentRecordType::Program) : nullptr;
+        if (!nca) {
+            WriteStatus("home menu: not in the installed firmware");
+            return false;
+        }
+        sys->GetFrontendAppletHolder().SetCurrentAppletId(Service::AM::AppletId::QLaunch);
+        path = nca->GetFullPath();
+        params.program_id = qlaunch;
+        params.applet_id = Service::AM::AppletId::QLaunch;
+        params.applet_type = Service::AM::AppletType::LibraryApplet;
+        params.launch_type = {};
+        extra_note = "home menu from the firmware";
+    } else if (const auto file = vfs->OpenFile(path, FileSys::OpenMode::Read)) {
         manual_provider->AddEntriesFromContainer(file);
         // Updates and DLC kept beside the game (.nsp / .xci in the same folder) are added for this game only
         u64 program_id = 0;
@@ -673,9 +716,6 @@ RETRO_API bool retro_load_game(const retro_game_info* game) {
         }
     }
 
-    Service::AM::FrontendAppletParameters params{};
-    params.applet_id = Service::AM::AppletId::Application;
-    params.launch_type = Service::AM::LaunchType::FrontendInitiated;
     const auto result = sys->Load(*window, path, params);
     if (result != Core::SystemResultStatus::Success) {
         ALOG("Eden could not load the game (status %u)", static_cast<unsigned>(result));
