@@ -55,3 +55,33 @@ edit('src/input_common/drivers/virtual_gamepad.h',
      '    std::array<std::atomic<float>, 10> rumble_low{}, rumble_high{};\n'
      '#endif\n\n'
      'private:\n')
+
+# 6. Phones with little memory (4-6 GB). Eden sizes its texture and buffer caches from the graphics memory it is told about,
+#    and a phone reports nearly all of its memory (3.6 GB on a 4 GB phone): the caches grew until Android closed the game.
+#    ArmPlay sets armplay_mem_cap (bytes, 0 = no limit) on such phones; the caches then clean up far sooner.
+CAP_DECL = '#ifdef ARMPLAY_LIBRETRO\nextern "C" unsigned long long armplay_mem_cap;\n#endif\n'
+edit('src/video_core/vulkan_common/vulkan_device.cpp',
+     'void Device::CollectPhysicalMemoryInfo() {\n',
+     CAP_DECL + 'void Device::CollectPhysicalMemoryInfo() {\n'
+     '#ifdef ARMPLAY_LIBRETRO\n    struct ArmPlayCap { u64& m; ~ArmPlayCap() { if (armplay_mem_cap && m > armplay_mem_cap) m = armplay_mem_cap; } } armplay_cap{device_access_memory};\n#endif\n')
+edit('src/video_core/texture_cache/texture_cache.h',
+     '        minimum_memory = static_cast<u64>((device_local_memory - mem_threshold) / 2);\n',
+     '        minimum_memory = static_cast<u64>((device_local_memory - mem_threshold) / 2);\n'
+     '#ifdef ARMPLAY_LIBRETRO\n'
+     '        if (armplay_mem_cap) {\n'
+     '            expected_memory = (std::min<u64>)(expected_memory, armplay_mem_cap * 6 / 10);\n'
+     '            critical_memory = (std::min<u64>)(critical_memory, armplay_mem_cap * 8 / 10);\n'
+     '            minimum_memory = (std::min<u64>)(minimum_memory, armplay_mem_cap * 3 / 10);\n'
+     '        }\n'
+     '#endif\n')
+edit('src/video_core/texture_cache/texture_cache.h', 'namespace VideoCommon {\n', CAP_DECL + 'namespace VideoCommon {\n')
+edit('src/video_core/buffer_cache/buffer_cache.h',
+     '        (std::max)((std::min)(device_local_memory - min_vacancy_critical, min_spacing_critical),\n                 DEFAULT_CRITICAL_MEMORY));\n}\n',
+     '        (std::max)((std::min)(device_local_memory - min_vacancy_critical, min_spacing_critical),\n                 DEFAULT_CRITICAL_MEMORY));\n'
+     '#ifdef ARMPLAY_LIBRETRO\n'
+     '    if (armplay_mem_cap) {\n'
+     '        minimum_memory = (std::min<u64>)(minimum_memory, armplay_mem_cap * 3 / 10);\n'
+     '        critical_memory = (std::min<u64>)(critical_memory, armplay_mem_cap * 45 / 100);\n'
+     '    }\n'
+     '#endif\n}\n')
+edit('src/video_core/buffer_cache/buffer_cache.h', 'namespace VideoCommon {\n', CAP_DECL + 'namespace VideoCommon {\n')

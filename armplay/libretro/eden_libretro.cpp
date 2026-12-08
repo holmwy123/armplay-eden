@@ -22,6 +22,7 @@
 #include "video_core/vulkan_common/vma.h"
 
 #include <atomic>
+#include <unistd.h>
 #include <cctype>
 #include <cstdlib>
 #include <chrono>
@@ -182,6 +183,7 @@ AHardwareBuffer_Desc last_desc{};
 std::string status_path;
 std::string extra_note;
 std::string driver_note;
+std::string memory_note;
 void WriteStatus(const char* note = nullptr);
 PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC pGetNativeClientBuffer = nullptr;
 PFNEGLCREATEIMAGEKHRPROC pCreateImage = nullptr;
@@ -365,6 +367,7 @@ void WriteStatus(const char* note) {
     std::fprintf(f, "GL: program %s, error 0x%x, pixels drawn %06x %06x %06x %s\n", linked ? "linked" : "NOT linked",
                  last_gl_error, probe[0], probe[1], probe[2], gl_notes.c_str());
     if (!driver_note.empty()) std::fprintf(f, "%s\n", driver_note.c_str());
+    if (!memory_note.empty()) std::fprintf(f, "%s\n", memory_note.c_str());
     if (!extra_note.empty()) std::fprintf(f, "%s\n", extra_note.c_str());
     if (note) std::fprintf(f, "%s\n", note);
     std::fclose(f);
@@ -646,7 +649,14 @@ RETRO_API void retro_get_system_av_info(retro_system_av_info* info) {
     info->timing.sample_rate = 48000.0;
 }
 
+// Phones with 6 GB of memory or less: Eden's graphics caches get at most 30% of it (see apply_patch.py, part 6). 0 = no limit
+extern "C" unsigned long long armplay_mem_cap = 0;
+
 RETRO_API void retro_init() {
+    {
+        const unsigned long long total = (unsigned long long)sysconf(_SC_PHYS_PAGES) * (unsigned long long)sysconf(_SC_PAGESIZE);
+        armplay_mem_cap = total && total <= 6656ULL * 1024 * 1024 ? total * 3 / 10 : 0;
+    }
     const char* dir = nullptr;
     if (env_cb && env_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &dir) && dir) system_dir = dir;
     eden_dir = (std::filesystem::path(system_dir) / "Eden").string();
@@ -726,6 +736,7 @@ RETRO_API bool retro_load_game(const retro_game_info* game) {
     // libadrenotools like the Eden app does. Its hook libraries come in the core's zip and sit beside the core.
     void* driver = nullptr;
     driver_note = "driver: the phone's own";
+    if (armplay_mem_cap) memory_note = "memory: graphics caches limited to " + std::to_string(armplay_mem_cap >> 20) + " MB (a phone with little memory)";
     if (const char* d = GetVar("eden_gpu_driver"); d && *d && std::filesystem::exists(d)) {
         Dl_info info{};
         dladdr(reinterpret_cast<void*>(&retro_load_game), &info);
