@@ -1,0 +1,37 @@
+name: Inspect Eden source (no build, no release)
+
+# Copies the Eden files ArmPlay's patches touch into the branch "inspect-out", so they can be read without building.
+on:
+  push:
+    branches: [ widescreen ]
+    paths: [ '.github/workflows/inspect.yml' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  inspect:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clone Eden and copy the files
+        run: |
+          git clone --depth 1 https://git.eden-emu.dev/eden-emu/eden.git eden
+          (cd eden && git log -1 --format='%H %ci %s') > eden-commit.txt
+          mkdir -p out/file_sys out/vfs out/loader out/hle
+          for f in patch_manager.cpp patch_manager.h romfs.cpp romfs.h registered_cache.h content_archive.h; do cp eden/src/core/file_sys/$f out/file_sys/ 2>/dev/null || true; done
+          cp eden/src/core/file_sys/vfs/*.h out/vfs/ 2>/dev/null || true
+          cp eden/src/core/file_sys/vfs/vfs_layered.cpp out/vfs/ 2>/dev/null || true
+          cp eden/src/core/file_sys/vfs/vfs_vector.cpp out/vfs/ 2>/dev/null || true
+          cp eden/src/core/loader/nca.cpp eden/src/core/loader/nsp.cpp eden/src/core/loader/deconstructed_rom_directory.cpp out/loader/ 2>/dev/null || true
+          grep -rn "PatchRomFS\|ApplyLayeredFS" eden/src --include=*.cpp --include=*.h > out/grep-patchromfs.txt || true
+          grep -rn "pchtxt\|\.pchtxt\|IPSwitch" eden/src/core --include=*.cpp --include=*.h | head -50 > out/grep-pchtxt.txt || true
+          cp eden-commit.txt out/
+      - name: Push result to branch inspect-out
+        run: |
+          git config user.name "armplay-ci"; git config user.email "ci@armplay"
+          git checkout -q --orphan inspect-out
+          git rm -rfq . >/dev/null 2>&1 || true
+          cp -r out/* . && rm -rf out eden eden-commit.txt
+          git add -A && git commit -qm "Eden source files for inspection" && git push -f origin inspect-out
