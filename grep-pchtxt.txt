@@ -1,0 +1,26 @@
+eden/src/core/file_sys/patch_manager.cpp:392:                } else if (file->GetExtension() == "pchtxt") {
+eden/src/core/file_sys/patch_manager.cpp:393:                    IPSwitchCompiler compiler{file};
+eden/src/core/file_sys/patch_manager.cpp:453:        } else if (patch_file->GetExtension() == "pchtxt") {
+eden/src/core/file_sys/patch_manager.cpp:454:            LOG_INFO(Loader, "    - Applying IPSwitch patch from mod \"{}\"",
+eden/src/core/file_sys/patch_manager.cpp:456:            const IPSwitchCompiler compiler{patch_file};
+eden/src/core/file_sys/patch_manager.cpp:945:                    } else if (file->GetExtension() == "pchtxt") {
+eden/src/core/file_sys/patch_manager.cpp:956:                    AppendCommaIfNotEmpty(types, "IPSwitch");
+eden/src/core/file_sys/ips_layer.cpp:105:struct IPSwitchRecord {
+eden/src/core/file_sys/ips_layer.cpp:108:struct IPSwitchCompiler::IPSwitchPatch {
+eden/src/core/file_sys/ips_layer.cpp:109:    ::Common::unordered_map<u32, IPSwitchRecord> records;
+eden/src/core/file_sys/ips_layer.cpp:113:IPSwitchCompiler::IPSwitchCompiler(VirtualFile patch_text_) : patch_text(std::move(patch_text_)) {
+eden/src/core/file_sys/ips_layer.cpp:117:IPSwitchCompiler::~IPSwitchCompiler() = default;
+eden/src/core/file_sys/ips_layer.cpp:119:std::array<u8, 32> IPSwitchCompiler::GetBuildID() const {
+eden/src/core/file_sys/ips_layer.cpp:123:static IPSwitchRecord EscapeStringSequences(std::string_view sv) {
+eden/src/core/file_sys/ips_layer.cpp:124:    IPSwitchRecord r{};
+eden/src/core/file_sys/ips_layer.cpp:150:void IPSwitchCompiler::Parse(std::span<u8 const> bytes) {
+eden/src/core/file_sys/ips_layer.cpp:151:    LOG_INFO(Loader, "IPSwitchCompiler: '{}'", patch_text->GetName());
+eden/src/core/file_sys/ips_layer.cpp:158:        // IPSwitch is case insensitive
+eden/src/core/file_sys/ips_layer.cpp:223:                IPSwitchRecord r{}; // hex replacement
+eden/src/core/file_sys/ips_layer.cpp:289:VirtualFile IPSwitchCompiler::Apply(const VirtualFile& in) const {
+eden/src/core/file_sys/patch_manager.h:73:    // - IPSwitch
+eden/src/core/file_sys/ips_layer.h:20:class IPSwitchCompiler {
+eden/src/core/file_sys/ips_layer.h:22:    explicit IPSwitchCompiler(VirtualFile patch_text);
+eden/src/core/file_sys/ips_layer.h:23:    ~IPSwitchCompiler();
+eden/src/core/file_sys/ips_layer.h:29:    struct IPSwitchPatch;
+eden/src/core/file_sys/ips_layer.h:35:    std::vector<IPSwitchPatch> patches;

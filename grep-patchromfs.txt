@@ -1,0 +1,11 @@
+eden/src/core/hle/service/filesystem/fsp/fsp_srv.cpp:538:        system, pm.PatchRomFS(base.get(), std::move(data), FileSys::ContentRecordType::Data));
+eden/src/core/hle/service/am/frontend/applet_web_browser.cpp:147:        return pm.PatchRomFS(nca.get(), nca->GetRomFS(), nca_type);
+eden/src/core/file_sys/patch_manager.cpp:531:void PatchManager::ApplyLayeredFS(VirtualFile& romfs, ContentRecordType type) const {
+eden/src/core/file_sys/patch_manager.cpp:604:VirtualFile PatchManager::PatchRomFS(const NCA* base_nca, VirtualFile base_romfs,
+eden/src/core/file_sys/patch_manager.cpp:726:        ApplyLayeredFS(romfs, type);
+eden/src/core/file_sys/patch_manager.cpp:1128:    const auto romfs = PatchRomFS(&nca, base_romfs, ContentRecordType::Control);
+eden/src/core/file_sys/romfs_factory.cpp:49:    return patch_manager.PatchRomFS(nca.get(), file, ContentRecordType::Program, packed_update_raw);
+eden/src/core/file_sys/romfs_factory.cpp:61:    return patch_manager.PatchRomFS(nca.get(), nca->GetRomFS(), type);
+eden/src/core/file_sys/patch_manager.h:87:    [[nodiscard]] VirtualFile PatchRomFS(const NCA* base_nca, VirtualFile base_romfs,
+eden/src/core/file_sys/patch_manager.h:113:    void ApplyLayeredFS(VirtualFile& romfs, ContentRecordType type) const;
+eden/src/yuzu/main_window.cpp:8578:    auto romfs = pm.PatchRomFS(base_nca.get(), base_romfs, type, packed_update_raw, false);
