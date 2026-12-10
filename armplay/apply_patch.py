@@ -85,3 +85,102 @@ edit('src/video_core/buffer_cache/buffer_cache.h',
      '    }\n'
      '#endif\n}\n')
 edit('src/video_core/buffer_cache/buffer_cache.h', 'namespace VideoCommon {\n', CAP_DECL + 'namespace VideoCommon {\n')
+
+# 7. Mario Kart 8 Deluxe widescreen (experimental, off unless the app turns it on).
+#    The app passes the phone's aspect ratio (eden_widescreen_ratio); the core stores it in armplay_mk8d_ratio. When the game's romfs is layered,
+#    PatchManager builds widescreen versions of the game's own UI archives IN MEMORY and layers them on top. Nothing is read from or written
+#    to the game files or to disk. (The 3D part of the widescreen is a pchtxt exefs patch that the app writes into Eden's load folder.)
+shutil.copy(ours / 'armplay' / 'mk8d_widescreen.h', root / 'src' / 'core' / 'file_sys' / 'armplay_mk8d_widescreen.h')
+edit('src/core/file_sys/patch_manager.cpp',
+     '#include "core/file_sys/vfs/vfs_vector.h"\n',
+     '#include "core/file_sys/vfs/vfs_vector.h"\n#ifdef ARMPLAY_LIBRETRO\n#include <map>\n#include "core/file_sys/armplay_mk8d_widescreen.h"\n#endif\n')
+edit('src/core/file_sys/patch_manager.cpp',
+     'void PatchManager::ApplyLayeredFS(VirtualFile& romfs, ContentRecordType type) const {\n',
+     '''#ifdef ARMPLAY_LIBRETRO
+extern "C" double armplay_mk8d_ratio;
+
+namespace {
+struct ArmPlayDir {
+    std::vector<VirtualFile> files;
+    std::map<std::string, ArmPlayDir> dirs;
+};
+VirtualDir ArmPlayToVfs(const ArmPlayDir& d, const std::string& name) {
+    std::vector<VirtualFile> files = d.files;
+    std::vector<VirtualDir> dirs;
+    for (const auto& [n, sub] : d.dirs) {
+        dirs.emplace_back(ArmPlayToVfs(sub, n));
+    }
+    return std::make_shared<VectorVfsDirectory>(std::move(files), std::move(dirs), name);
+}
+// Widescreen versions of the changed UI archives, as a romfs layer (UI/...). nullptr when there is nothing to add.
+VirtualDir ArmPlayWidescreenLayer(const VirtualDir& original_romfs, double ratio) {
+    auto built = ArmPlayWs::BuildAll(ratio, [&](const std::string& rel, ArmPlayWs::Bytes& out) {
+        const auto f = original_romfs->GetFileRelative(rel);
+        if (f == nullptr) {
+            return false;
+        }
+        out = f->ReadAllBytes();
+        return !out.empty();
+    });
+    if (built.empty()) {
+        return nullptr;
+    }
+    ArmPlayDir root;
+    for (auto& [path, bytes] : built) {
+        ArmPlayDir* d = &root;
+        size_t start = 0;
+        for (;;) {
+            const auto slash = path.find('/', start);
+            if (slash == std::string::npos) {
+                d->files.emplace_back(std::make_shared<VectorVfsFile>(std::move(bytes), path.substr(start)));
+                break;
+            }
+            d = &d->dirs[path.substr(start, slash - start)];
+            start = slash + 1;
+        }
+    }
+    LOG_INFO(Loader, "    RomFS: ArmPlay widescreen UI ({} archives, aspect {:.4f})", built.size(), ratio);
+    return ArmPlayToVfs(root, "");
+}
+} // namespace
+#endif
+
+void PatchManager::ApplyLayeredFS(VirtualFile& romfs, ContentRecordType type) const {
+''')
+edit('src/core/file_sys/patch_manager.cpp',
+     '''    // When there are no layers to apply, return early as there is no need to rebuild the RomFS
+    if (layers.empty() && layers_ext.empty()) {
+        return;
+    }
+
+    auto extracted = ExtractRomFS(romfs);
+    if (extracted == nullptr) {
+        return;
+    }
+
+    layers.emplace_back(std::move(extracted));
+''',
+     '''#ifdef ARMPLAY_LIBRETRO
+    const bool armplay_ws = title_id == 0x0100152000022000ULL && type == ContentRecordType::Program && armplay_mk8d_ratio > 0.0;
+#else
+    const bool armplay_ws = false;
+#endif
+    // When there are no layers to apply, return early as there is no need to rebuild the RomFS
+    if (layers.empty() && layers_ext.empty() && !armplay_ws) {
+        return;
+    }
+
+    auto extracted = ExtractRomFS(romfs);
+    if (extracted == nullptr) {
+        return;
+    }
+
+#ifdef ARMPLAY_LIBRETRO
+    if (armplay_ws) {
+        if (auto ws = ArmPlayWidescreenLayer(extracted, armplay_mk8d_ratio)) {
+            layers.insert(layers.begin(), std::move(ws));
+        }
+    }
+#endif
+    layers.emplace_back(std::move(extracted));
+''')

@@ -407,7 +407,16 @@ Settings::ResolutionSetup ResolutionSetting(float scale) {
     return Settings::ResolutionSetup::Res1X;
 }
 
+// Mario Kart 8 Deluxe widescreen (experimental): the phone's aspect ratio when the app turned it on, else 0 (see apply_patch.py, part 7).
+// Eden's PatchManager reads it when it layers the game's romfs.
+extern "C" double armplay_mk8d_ratio = 0.0;
+
 void ApplyOptions() {
+    {
+        const char* wr = GetVar("eden_widescreen_ratio");
+        const double r = wr ? std::atof(wr) : 0.0;
+        armplay_mk8d_ratio = (r > 1.78 && r < 4.0) ? r : 0.0;
+    }
     const bool docked = Is("eden_docked", "Docked");
     Settings::values.use_docked_mode.SetValue(docked ? Settings::ConsoleMode::Docked
                                                      : Settings::ConsoleMode::Handheld);
@@ -644,7 +653,7 @@ RETRO_API void retro_get_system_av_info(retro_system_av_info* info) {
     info->geometry.base_height = out_h;
     info->geometry.max_width = out_w;
     info->geometry.max_height = out_h;
-    info->geometry.aspect_ratio = 16.0f / 9.0f;
+    info->geometry.aspect_ratio = armplay_mk8d_ratio > 0.0 ? float(armplay_mk8d_ratio) : 16.0f / 9.0f;   // widescreen mod: the 16:9 frame is shown stretched to the phone
     info->timing.fps = 60.0;
     info->timing.sample_rate = 48000.0;
 }

@@ -4,8 +4,8 @@ name: Build Eden core for ArmPlay
 # and publishes it as the release "armplay-latest". Runs every Monday, on every push to main, or by hand.
 on:
   push:
-    branches: [ main ]
-    paths-ignore: [ 'README.md', '.github/workflows/snapshot.yml' ]
+    branches: [ main, widescreen ]
+    paths-ignore: [ 'README.md', '.github/workflows/snapshot.yml', '.github/workflows/inspect.yml' ]
   schedule:
     - cron: '17 5 * * 1'
   workflow_dispatch:
@@ -100,5 +100,7 @@ jobs:
         run: |
           cd armplay-eden
           notes="Eden $(cut -c1-8 ../eden-commit.txt) built as a libretro core for ArmPlay (Android arm64). Eden is GPL-3.0-or-later; source-changes.zip has ArmPlay's changes and the Eden commit they apply to. Eden's source: https://git.eden-emu.dev/eden-emu/eden"
-          gh release delete armplay-latest --yes --cleanup-tag 2>/dev/null || true
-          gh release create armplay-latest ../eden_libretro_android.so.zip ../source-changes.zip --title "ArmPlay Eden core" --notes "$notes"
+          # main publishes armplay-latest (what the app downloads); any other branch publishes a separate test pre-release
+          if [ "${GITHUB_REF_NAME}" = "main" ]; then tag=armplay-latest; extra=""; else tag=armplay-widescreen-test; extra="--prerelease"; fi
+          gh release delete $tag --yes --cleanup-tag 2>/dev/null || true
+          gh release create $tag ../eden_libretro_android.so.zip ../source-changes.zip --title "ArmPlay Eden core ($tag)" --notes "$notes" $extra --target "${GITHUB_SHA}"
